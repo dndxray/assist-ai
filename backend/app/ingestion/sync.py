@@ -1,4 +1,5 @@
 from datetime import datetime
+import re
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -12,45 +13,31 @@ from app.db.models import (
 from app.ingestion.sheets_client import read_all_rows
 
 
+def extract_drive_file_id(url: str) -> str | None:
+    match = re.search(r"[-\w]{25,}", url)
+    return match.group(0) if match else None
+
+
 def sync_submissions(db: Session) -> dict:
     rows = read_all_rows()
-
     if not rows:
-        return {
-            "created": 0,
-            "skipped": 0,
-            "errors": [],
-        }
+        return {"created": 0, "skipped": 0, "errors": []}
 
     headers = rows[0]
     data_rows = rows[1:]
+    header_index = {header.strip(): index for index, header in enumerate(headers)}
 
-    header_index = {
-        header.strip(): index
-        for index, header in enumerate(headers)
-    }
-
-    required_headers = [
-        "Nama Lengkap",
-        "NIM",
-        "Pertemuan",
-    ]
-
+    required_headers = ["Nama Lengkap", "NIM", "Pertemuan"]
     for header in required_headers:
         if header not in header_index:
-            raise ValueError(
-                f"Kolom '{header}' tidak ditemukan di Google Sheets"
-            )
+            raise ValueError(f"Kolom '{header}' tidak ditemukan di Google Sheets")
 
     file_header = (
         "Kumpulkan laporan dengan format nama file "
         "NIM_Pertemuan_E2 (24060123140165_1_E2)"
     )
-
     if file_header not in header_index:
-        raise ValueError(
-            f"Kolom file '{file_header}' tidak ditemukan"
-        )
+        raise ValueError(f"Kolom file '{file_header}' tidak ditemukan")
 
     created = 0
     skipped = 0
@@ -60,10 +47,8 @@ def sync_submissions(db: Session) -> dict:
         try:
             def get_value(header: str) -> str:
                 index = header_index[header]
-
                 if index >= len(row):
                     return ""
-
                 return row[index].strip()
 
             name = get_value("Nama Lengkap")
@@ -75,36 +60,19 @@ def sync_submissions(db: Session) -> dict:
                 skipped += 1
                 continue
 
-            student = db.scalar(
-                select(Student).where(Student.nim == nim)
-            )
-
+            student = db.scalar(select(Student).where(Student.nim == nim))
             if not student:
-                errors.append(
-                    f"Baris {row_number}: NIM {nim} tidak ditemukan"
-                )
+                errors.append(f"Baris {row_number}: NIM {nim} tidak ditemukan")
                 continue
 
             try:
                 meeting_number = int(meeting_value)
             except ValueError:
-                meeting_number = int(
-                    meeting_value.lower()
-                    .replace("pertemuan", "")
-                    .strip()
-                )
+                meeting_number = int(meeting_value.lower().replace("pertemuan", "").strip())
 
-            meeting = db.scalar(
-                select(Meeting).where(
-                    Meeting.number == meeting_number
-                )
-            )
-
+            meeting = db.scalar(select(Meeting).where(Meeting.number == meeting_number))
             if not meeting:
-                errors.append(
-                    f"Baris {row_number}: "
-                    f"Pertemuan {meeting_number} tidak ditemukan"
-                )
+                errors.append(f"Baris {row_number}: Pertemuan {meeting_number} tidak ditemukan")
                 continue
 
             existing = db.scalar(
@@ -113,7 +81,6 @@ def sync_submissions(db: Session) -> dict:
                     Submission.meeting_id == meeting.id,
                 )
             )
-
             if existing:
                 skipped += 1
                 continue
@@ -124,29 +91,21 @@ def sync_submissions(db: Session) -> dict:
                 submitted_at=datetime.now(),
                 status="pending",
             )
-
             db.add(submission)
             db.flush()
 
             if file_value:
+                drive_id = extract_drive_file_id(file_value)
                 submission_file = SubmissionFile(
                     submission_id=submission.id,
-                    filename=file_value,
+                    filename= "",
+                    drive_file_id=drive_id,
                 )
-
                 db.add(submission_file)
 
             created += 1
-
         except Exception as exc:
-            errors.append(
-                f"Baris {row_number}: {exc}"
-            )
+            errors.append(f"Baris {row_number}: {exc}")
 
     db.commit()
-
-    return {
-        "created": created,
-        "skipped": skipped,
-        "errors": errors,
-    }
+    return {"created": created, "skipped": skipped, "errors": errors}
